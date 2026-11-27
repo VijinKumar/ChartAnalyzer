@@ -7,13 +7,15 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
+import kotlin.math.max
 
 data class ScreenInfo(
     val asset: String? = null,
     val payout: Int? = null,
-    val tfSec: Int? = null,
+    val tfSec: Int? = null,        // timeframe written as text (M5, S30 ...)
     val tzMin: Int? = null,
-    val clockSec: Int? = null   // platform clock (seconds since midnight) read from the screen
+    val clockSec: Int? = null,     // platform clock (seconds since midnight)
+    val pxPerSec: Float? = null    // chart time-axis scale: pixels per second
 )
 
 /** Reads the trading app's own text from a screenshot (on-device OCR, no internet). */
@@ -23,11 +25,13 @@ object ScreenReader {
 
     private val PAIR = Regex("""\b([A-Z]{3})\s?/\s?([A-Z]{3})\b""")
     private val NAMED = Regex("""([A-Z][A-Za-z0-9&.\- ]{2,22}?)\s*\(OTC\)""")
+    private val NAMED_CUT = Regex("""([A-Z][A-Za-z0-9&.\- ]{2,22}?)\s*\(O""")   // "Apple (O..." (name cut off by the app)
     private val PAYOUT = Regex("""\b(\d{2,3})\s?%""")
     private val TF = Regex("""\b([MSH])\s?(\d{1,2})\b""")
     private val TF_WORD = Regex("""\b(\d{1,2})\s?(sec|seconds|min|minute|minutes)\b""", RegexOption.IGNORE_CASE)
     private val UTC = Regex("""UTC\s*([+\-\u2212\u2013])\s*(\d{1,2})(?:\s*:?\s*(\d{2}))?""", RegexOption.IGNORE_CASE)
     private val CLOCK = Regex("""\b([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)\b""")
+    private val AXIS = Regex("""^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$""")
 
     fun read(bmp: Bitmap, done: (ScreenInfo) -> Unit) {
         recognizer.process(InputImage.fromBitmap(bmp, 0))
@@ -37,42 +41,57 @@ object ScreenReader {
 
     private fun dist(a: Rect, b: Rect) = abs(a.centerX() - b.centerX()) + abs(a.centerY() - b.centerY())
 
+    private class Cand(val name: String, val box: Rect?)
+    private class Lbl(val min: Int, val cx: Int, val cy: Int)
+
     private fun parse(t: Text): ScreenInfo {
         val lines = t.textBlocks.flatMap { it.lines }
 
-        // --- asset ---
-        var asset: String? = null
-        var assetBox: Rect? = null
+        // ---------- asset candidates ----------
+        val cands = ArrayList<Cand>()
         for (l in lines) {
             val s = l.text
             val m = PAIR.find(s)
             if (m != null) {
-                asset = m.groupValues[1] + "/" + m.groupValues[2] + (if (s.contains("OTC", true)) " (OTC)" else "")
-                assetBox = l.boundingBox
-                break
+                // a bracket means an OTC name, even when the app cuts it to "(O..."
+                val otc = s.contains("OTC", true) || s.contains("(")
+                cands.add(Cand(m.groupValues[1] + "/" + m.groupValues[2] + (if (otc) " (OTC)" else ""), l.boundingBox))
+                continue
             }
-            val n = NAMED.find(s)
-            if (n != null) {
-                asset = n.groupValues[1].trim() + " (OTC)"
-                assetBox = l.boundingBox
-                break
-            }
+            val n = NAMED.find(s) ?: NAMED_CUT.find(s)
+            if (n != null) cands.add(Cand(n.groupValues[1].trim() + " (OTC)", l.boundingBox))
         }
 
-        // --- payout % (closest to the asset line) ---
-        var payout: Int? = null
-        var bestD = Int.MAX_VALUE
+        // ---------- payout candidates ----------
+        val pays = ArrayList<Pair<Int, Rect>>()
         for (l in lines) {
-            val bb = l.boundingBox
+            val bb = l.boundingBox ?: continue
             for (m in PAYOUT.findAll(l.text)) {
                 val v = m.groupValues[1].toInt()
-                if (v !in 50..100) continue
-                val d = if (assetBox != null && bb != null) abs(bb.centerY() - assetBox.centerY()) else 0
-                if (d < bestD) { bestD = d; payout = v }
+                if (v in 50..100) pays.add(v to bb)
             }
         }
 
-        // --- timeframe (M1, M5, S30, H1 ... or "1 minute") ---
+        // The selected asset is the one with a payout % on the SAME ROW (asset selector).
+        var asset: String? = null
+        var payout: Int? = null
+        for (c in cands) {
+            val cb = c.box ?: continue
+            val p = pays
+                .filter { abs(it.second.centerY() - cb.centerY()) <= max(30, cb.height()) }
+                .minByOrNull { abs(it.second.centerX() - cb.centerX()) }
+            if (p != null) { asset = c.name; payout = p.first; break }
+        }
+        if (asset == null && cands.isNotEmpty()) {
+            asset = cands[0].name
+            val cb = cands[0].box
+            if (cb != null) {
+                val p = pays.minByOrNull { abs(it.second.centerY() - cb.centerY()) }
+                if (p != null && abs(p.second.centerY() - cb.centerY()) < 150) payout = p.first
+            }
+        }
+
+        // ---------- timeframe written as text ----------
         var tf: Int? = null
         loop@ for (l in lines) {
             for (m in TF.findAll(l.text)) {
@@ -95,7 +114,7 @@ object ScreenReader {
             }
         }
 
-        // --- time zone ("UTC-3", "UTC+5:30") ---
+        // ---------- time zone + platform clock ----------
         var tz: Int? = null
         var utcBox: Rect? = null
         for (l in lines) {
@@ -107,8 +126,6 @@ object ScreenReader {
             utcBox = l.boundingBox
             break
         }
-
-        // --- platform clock: the hh:mm:ss closest to the UTC label ---
         var clock: Int? = null
         if (utcBox != null) {
             var bestC = Int.MAX_VALUE
@@ -123,6 +140,30 @@ object ScreenReader {
             }
         }
 
-        return ScreenInfo(asset, payout, tf, tz, clock)
+        // ---------- chart time axis (03:38  03:54  04:10 ...) -> pixels per second ----------
+        val labels = ArrayList<Lbl>()
+        for (l in lines) {
+            val m = AXIS.find(l.text.trim()) ?: continue
+            val bb = l.boundingBox ?: continue
+            labels.add(Lbl(m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt(), bb.centerX(), bb.centerY()))
+        }
+        var pxPerSec: Float? = null
+        var best: List<Lbl> = emptyList()
+        for (a in labels) {
+            val row = labels.filter { abs(it.cy - a.cy) <= 20 }
+            if (row.size > best.size) best = row
+        }
+        if (best.size >= 3) {
+            val row = best.sortedBy { it.cx }
+            val rates = ArrayList<Float>()
+            for (i in 0 until row.size - 1) {
+                val dtMin = (row[i + 1].min - row[i].min + 1440) % 1440
+                val dx = row[i + 1].cx - row[i].cx
+                if (dtMin in 1..720 && dx > 20) rates.add(dx / (dtMin * 60f))
+            }
+            if (rates.isNotEmpty()) pxPerSec = rates.sorted()[rates.size / 2]
+        }
+
+        return ScreenInfo(asset, payout, tf, tz, clock, pxPerSec)
     }
 }

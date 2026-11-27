@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 
-data class Candle(val open: Float, val high: Float, val low: Float, val close: Float)
+data class Candle(val open: Float, val high: Float, val low: Float, val close: Float, val x: Float = 0f)
 
 /** Where the candles are on screen, as fractions of the screenshot. TUNE THESE for your phone/app layout. */
 object Config {
@@ -65,13 +65,13 @@ object CandleExtractor {
             if (cls == NONE) { x++; continue }
             var x1 = x
             while (x1 + 1 < w && colClass[x1 + 1] == cls) x1++
-            buildCandle(mask, w, h, x, x1, cls)?.let { out.add(it) }
+            buildCandle(mask, w, h, x, x1, cls, r.left)?.let { out.add(it) }
             x = x1 + 1
         }
         return out
     }
 
-    private fun buildCandle(mask: IntArray, w: Int, h: Int, x0: Int, x1: Int, cls: Int): Candle? {
+    private fun buildCandle(mask: IntArray, w: Int, h: Int, x0: Int, x1: Int, cls: Int, xOff: Int): Candle? {
         var top = Int.MAX_VALUE; var bot = -1
         val rowCount = IntArray(h)
         for (x in x0..x1) for (y in 0 until h) {
@@ -93,6 +93,6 @@ object CandleExtractor {
         // screen y grows downward, so price = -y
         val open = if (cls == GREEN) -bBot else -bTop
         val close = if (cls == GREEN) -bTop else -bBot
-        return Candle(open.toFloat(), (-top).toFloat(), (-bot).toFloat(), close.toFloat())
+        return Candle(open.toFloat(), (-top).toFloat(), (-bot).toFloat(), close.toFloat(), xOff + (x0 + x1) / 2f)
     }
 }

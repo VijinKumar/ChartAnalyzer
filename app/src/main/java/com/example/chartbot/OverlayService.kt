@@ -33,6 +33,7 @@ import android.widget.TextView
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ln
 
 class OverlayService : Service() {
 
@@ -78,6 +79,9 @@ class OverlayService : Service() {
     private var busy = false
     private var entryEpoch = 0L
     private var pendingId = -1
+    private var lastCapMs = 0L
+    private var lastPlatSec = 0
+    private var lastTzUsed = 0
     private var capW = 0
     private var capH = 0
     private val tfChoices = listOf(30, 60, 120, 300, 900)
@@ -203,11 +207,13 @@ class OverlayService : Service() {
             lockedTf = tfChoices[(i + 1) % tfChoices.size]
             vTf.text = tfLabel(lockedTf!!) + " (manual)"
             vTf.setTextColor(Ui.AMBER)
+            updateEntry(lockedTf!!)
         }
         cTf.setOnLongClickListener {
             lockedTf = null
             vTf.text = "auto"
             vTf.setTextColor(Ui.CYAN)
+            updateEntry(lastTfSec ?: 60)
             true
         }
         panel.addView(pair(cAsset, cPay), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -446,10 +452,10 @@ class OverlayService : Service() {
         worker.execute {
             val candles = CandleExtractor.extract(bmp)
             val sig = Analyzer.analyze(candles)
+            val spacing = medianSpacing(candles)
             handler.post {
-                val top = Bitmap.createBitmap(bmp, 0, 0, bmp.width, (bmp.height * 0.65f).toInt())
-                ScreenReader.read(top) { info ->
-                    render(info, sig, candles.size, capMs)
+                ScreenReader.read(bmp) { info ->
+                    render(info, sig, candles.size, capMs, spacing)
                     setBusy(false)
                 }
             }
@@ -481,19 +487,23 @@ class OverlayService : Service() {
         }
     }
 
-    private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long) {
+    private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long, spacing: Float?) {
         info.asset?.let { lastAsset = it }
         info.payout?.let { lastPayout = it }
-        info.tfSec?.let { lastTfSec = it }
+        // timeframe: text on screen (M5) first, otherwise measured from candle spacing vs the time axis
+        val chartTf = if (info.pxPerSec != null && spacing != null) snapTf(spacing / info.pxPerSec) else null
+        val detTf = info.tfSec ?: chartTf
+        detTf?.let { lastTfSec = it }
         info.tzMin?.let { lastTzMin = it }
 
         field(vAsset, info.asset, lastAsset, "Not found")
         field(vPayout, info.payout?.let { "$it%" }, lastPayout?.let { "$it%" }, "Not found")
 
-        val tfSec = lockedTf ?: info.tfSec ?: lastTfSec ?: 60
+        val tfSec = lockedTf ?: detTf ?: lastTfSec ?: 60
         when {
             lockedTf != null -> { vTf.text = tfLabel(tfSec) + " (manual)"; vTf.setTextColor(Ui.AMBER) }
             info.tfSec != null -> { vTf.text = tfLabel(tfSec); vTf.setTextColor(Ui.CYAN) }
+            chartTf != null -> { vTf.text = tfLabel(tfSec) + " (chart)"; vTf.setTextColor(Ui.CYAN) }
             lastTfSec != null -> { vTf.text = tfLabel(tfSec); vTf.setTextColor(Ui.AMBER) }
             else -> { vTf.text = "M1 (default)"; vTf.setTextColor(Ui.AMBER) }
         }
@@ -515,12 +525,10 @@ class OverlayService : Service() {
         }
 
         // entry time: next candle open, in the platform's own clock / time zone
-        val platSec = info.clockSec ?: (((capMs + tzMin * 60_000L) / 1000L) % 86_400L).toInt()
-        val nextSec = (platSec / tfSec + 1) * tfSec
-        entryEpoch = capMs + (nextSec - platSec) * 1000L
-        val hh = (nextSec / 3600) % 24; val mm = (nextSec / 60) % 60; val ss = nextSec % 60
-        val clockTxt = if (tfSec < 60) "%02d:%02d:%02d".format(hh, mm, ss) else "%02d:%02d".format(hh, mm)
-        tvEntry.text = "ENTRY  $clockTxt  (${tzLabel(tzMin)})"
+        lastCapMs = capMs
+        lastTzUsed = tzMin
+        lastPlatSec = info.clockSec ?: (((capMs + tzMin * 60_000L) / 1000L) % 86_400L).toInt()
+        updateEntry(tfSec)
 
         val color = when (sig.direction) { "UP" -> Ui.GREEN; "DOWN" -> Ui.RED; else -> Ui.MUTED }
         tvDir.text = when (sig.direction) { "UP" -> "UP ▲"; "DOWN" -> "DOWN ▼"; else -> "NEUTRAL" }
@@ -536,6 +544,28 @@ class OverlayService : Service() {
         } else resultRow.visibility = View.GONE
         tvStats.text = log.summary()
         scheduleAuto()
+    }
+
+    /** Recomputes entry time + countdown from the last capture (also used when the timeframe is changed by hand). */
+    private fun updateEntry(tfSec: Int) {
+        if (lastCapMs <= 0L) return
+        val nextSec = (lastPlatSec / tfSec + 1) * tfSec
+        entryEpoch = lastCapMs + (nextSec - lastPlatSec) * 1000L
+        val hh = (nextSec / 3600) % 24; val mm = (nextSec / 60) % 60; val ss = nextSec % 60
+        val clockTxt = if (tfSec < 60) "%02d:%02d:%02d".format(hh, mm, ss) else "%02d:%02d".format(hh, mm)
+        tvEntry.text = "ENTRY  $clockTxt  (${tzLabel(lastTzUsed)})"
+    }
+
+    private fun medianSpacing(c: List<Candle>): Float? {
+        val d = c.zipWithNext { a, b -> b.x - a.x }.filter { it > 2f }.sorted()
+        return if (d.size >= 3) d[d.size / 2] else null
+    }
+
+    private fun snapTf(sec: Float): Int? {
+        if (sec <= 0f) return null
+        val opts = listOf(5, 10, 15, 30, 60, 120, 180, 300, 600, 900, 1800, 3600, 14400)
+        val best = opts.minByOrNull { abs(ln((sec / it).toDouble())) } ?: return null
+        return if (abs(ln((sec / best).toDouble())) < 0.25) best else null
     }
 
     private fun setBar(pct: Int, color: Int) {
