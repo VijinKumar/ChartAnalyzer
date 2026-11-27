@@ -27,7 +27,15 @@ jobs:
           gradle-version: 8.7
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          msg=$(grep -E "^e: |error:|What went wrong|Execution failed|AAPT" -A2 build.log | head -40 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=Build errors::$msg"
 
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk ChartAnalyzer.apk
