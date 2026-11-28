@@ -30,12 +30,33 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.max
 
 class OverlayService : Service() {
+
+    private class Sample(val ts: Long, val v: Double, val s: String)
+
+    private class Trade(val logId: Int, val dir: String, val startMs: Long, val endMs: Long) {
+        var sp: Sample? = null
+        var ep: Sample? = null
+    }
+
+    companion object {
+        /** Auto mode takes its screenshot this long before the trade starts, so the signal shows ~5 s before. */
+        const val CAPTURE_LEAD_MS = 7_000L
+        /** The panel is kept narrower than this share of the screen so it does not hide the price tag. */
+        const val PANEL_WIDTH = 0.70f
+        /** Price strip = right-hand part of the screen (the price axis). */
+        const val STRIP_LEFT = 0.74f
+        const val STRIP_TOP = 0.10f
+        const val STRIP_BOTTOM = 0.74f
+    }
 
     private lateinit var wm: WindowManager
     private lateinit var log: SignalLog
@@ -50,6 +71,7 @@ class OverlayService : Service() {
     private var display: VirtualDisplay? = null
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val priceWorker = Executors.newSingleThreadExecutor()
 
     // UI
     private lateinit var vAsset: TextView
@@ -63,19 +85,23 @@ class OverlayService : Service() {
     private lateinit var tvWhy: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvStats: TextView
+    private lateinit var tvPrice: TextView
+    private lateinit var tvTick: TextView
+    private lateinit var tvTrade: TextView
+    private lateinit var tvLast: TextView
     private lateinit var btnAnalyze: TextView
     private lateinit var btnAuto: TextView
+    private lateinit var btnTrack: TextView
     private lateinit var barFill: View
     private lateinit var barRest: View
     private lateinit var resultRow: LinearLayout
 
-    // state
+    // detected state
     private var lastAsset: String? = null
     private var lastPayout: Int? = null
     private var lastTfSec: Int? = null
     private var lastTzMin: Int? = null
     private var lockedTf: Int? = null
-    private var auto = false
     private var busy = false
     private var entryEpoch = 0L
     private var pendingId = -1
@@ -85,6 +111,16 @@ class OverlayService : Service() {
     private var capW = 0
     private var capH = 0
     private val tfChoices = listOf(30, 60, 120, 300, 900)
+
+    // switches
+    private var auto = false
+    private var tracking = false
+
+    // price tracking + trades
+    private val samples = ArrayDeque<Sample>()
+    private val trades = ArrayList<Trade>()
+    private var priceBusy = false
+    private var noPrice = 0
 
     private fun dp(v: Int) = Ui.dp(this, v)
 
@@ -170,31 +206,48 @@ class OverlayService : Service() {
         return t
     }
 
+    private fun toggle(): TextView {
+        val t = Ui.text(this, "", 12f, Ui.MUTED, true)
+        t.gravity = Gravity.CENTER
+        t.setPadding(dp(8), dp(11), dp(8), dp(11))
+        t.isClickable = true
+        return t
+    }
+
+    private fun styleToggle(b: TextView, name: String, on: Boolean) {
+        b.text = "$name  ${if (on) "ON" else "OFF"}"
+        b.setTextColor(if (on) Ui.GREEN else Ui.MUTED)
+        b.background = Ui.rounded(
+            this, if (on) Color.parseColor("#2222C55E") else Ui.CARD,
+            14, if (on) Ui.GREEN else Ui.CARD_STROKE, 1
+        )
+    }
+
     private fun buildPanel() {
         panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
         panel.background = Ui.rounded(this, Ui.BG, 22, Color.parseColor("#4422D3EE"), 1)
-        panel.setPadding(dp(14), dp(12), dp(14), dp(14))
+        panel.setPadding(dp(12), dp(10), dp(12), dp(12))
         panel.elevation = dp(10).toFloat()
 
-        // header: logo + title + minimize + close (drag by the header)
+        // header
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         val logo = ImageView(this)
         logo.setImageResource(R.drawable.logo)
-        header.addView(logo, LinearLayout.LayoutParams(dp(42), dp(42)))
+        header.addView(logo, LinearLayout.LayoutParams(dp(38), dp(38)))
         val titles = LinearLayout(this)
         titles.orientation = LinearLayout.VERTICAL
-        titles.addView(Ui.text(this, "CHART ANALYZER", 15f, Ui.CYAN, true))
-        titles.addView(Ui.text(this, "Auto market analysis  •  drag to move", 10f, Ui.MUTED))
-        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(10) })
+        titles.addView(Ui.text(this, "CHART ANALYZER", 13f, Ui.CYAN, true))
+        titles.addView(Ui.text(this, "drag here to move", 9f, Ui.MUTED))
+        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
         val min = roundBtn("–")
         min.setOnClickListener { showBubble() }
         val close = roundBtn("×")
         close.setOnClickListener { stopSelf() }
-        header.addView(min, LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(6) })
-        header.addView(close, LinearLayout.LayoutParams(dp(32), dp(32)))
+        header.addView(min, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(5) })
+        header.addView(close, LinearLayout.LayoutParams(dp(30), dp(30)))
         panel.addView(header)
 
         // detected info chips
@@ -216,14 +269,14 @@ class OverlayService : Service() {
             updateEntry(lastTfSec ?: 60)
             true
         }
-        panel.addView(pair(cAsset, cPay), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        panel.addView(pair(cTf, cTz), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        panel.addView(pair(cAsset, cPay), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        panel.addView(pair(cTf, cTz), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
         // signal card
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
         card.background = Ui.rounded(this, Ui.CARD_DARK, 16, Ui.CARD_STROKE, 1)
-        card.setPadding(dp(14), dp(10), dp(14), dp(12))
+        card.setPadding(dp(12), dp(8), dp(12), dp(10))
 
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
@@ -231,14 +284,14 @@ class OverlayService : Service() {
         val left = LinearLayout(this)
         left.orientation = LinearLayout.VERTICAL
         left.addView(Ui.text(this, "DIRECTION", 9f, Ui.MUTED, true))
-        tvDir = Ui.text(this, "—", 30f, Ui.MUTED, true)
+        tvDir = Ui.text(this, "—", 26f, Ui.MUTED, true)
         left.addView(tvDir)
         top.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
         val right = LinearLayout(this)
         right.orientation = LinearLayout.VERTICAL
         right.gravity = Gravity.END
-        right.addView(Ui.text(this, "SIGNAL STRENGTH", 9f, Ui.MUTED, true))
-        tvPct = Ui.text(this, "—", 24f, Ui.CYAN, true)
+        right.addView(Ui.text(this, "STRENGTH", 9f, Ui.MUTED, true))
+        tvPct = Ui.text(this, "—", 22f, Ui.CYAN, true)
         right.addView(tvPct)
         top.addView(right, LinearLayout.LayoutParams(-2, -2))
         card.addView(top)
@@ -250,50 +303,67 @@ class OverlayService : Service() {
         barRest = View(this)
         bar.addView(barFill, LinearLayout.LayoutParams(0, -1, 0f))
         bar.addView(barRest, LinearLayout.LayoutParams(0, -1, 100f))
-        card.addView(bar, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(8) })
+        card.addView(bar, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(6) })
 
         val entryRow = LinearLayout(this)
         entryRow.orientation = LinearLayout.HORIZONTAL
         entryRow.gravity = Gravity.CENTER_VERTICAL
-        tvEntry = Ui.text(this, "ENTRY  —", 13f, Ui.TEXT, true)
-        tvCount = Ui.text(this, "", 13f, Ui.AMBER, true)
+        tvEntry = Ui.text(this, "ENTRY  —", 12f, Ui.TEXT, true)
+        tvCount = Ui.text(this, "", 12f, Ui.AMBER, true)
         entryRow.addView(tvEntry, LinearLayout.LayoutParams(0, -2, 1f))
         entryRow.addView(tvCount)
-        card.addView(entryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        card.addView(entryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
-        tvWhy = Ui.text(this, "", 10f, Ui.MUTED)
-        card.addView(tvWhy, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        panel.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        tvWhy = Ui.text(this, "", 9f, Ui.MUTED)
+        card.addView(tvWhy, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
+        panel.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
-        // action buttons
+        // live price + trade card
+        val pc = LinearLayout(this)
+        pc.orientation = LinearLayout.VERTICAL
+        pc.background = Ui.rounded(this, Ui.CARD_DARK, 16, Ui.CARD_STROKE, 1)
+        pc.setPadding(dp(12), dp(8), dp(12), dp(10))
+        val prow = LinearLayout(this)
+        prow.orientation = LinearLayout.HORIZONTAL
+        prow.gravity = Gravity.CENTER_VERTICAL
+        val pl = LinearLayout(this)
+        pl.orientation = LinearLayout.VERTICAL
+        pl.addView(Ui.text(this, "LIVE PRICE  (every 1 s)", 9f, Ui.MUTED, true))
+        tvPrice = Ui.text(this, "—", 20f, Ui.TEXT, true)
+        pl.addView(tvPrice)
+        prow.addView(pl, LinearLayout.LayoutParams(0, -2, 1f))
+        tvTick = Ui.text(this, "", 10f, Ui.MUTED)
+        prow.addView(tvTick)
+        pc.addView(prow)
+        tvTrade = Ui.text(this, "Price tracking is off", 11f, Ui.MUTED, true)
+        pc.addView(tvTrade, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        tvLast = Ui.text(this, "", 10f, Ui.MUTED)
+        pc.addView(tvLast, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        panel.addView(pc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        // buttons
         btnAnalyze = Ui.button(this, "ANALYZE SCREENSHOT", Ui.CYAN, Ui.BLUE, Color.parseColor("#04111F"))
         btnAnalyze.setOnClickListener { analyze() }
-        btnAuto = Ui.text(this, "AUTO  OFF", 12f, Ui.MUTED, true)
-        btnAuto.gravity = Gravity.CENTER
-        btnAuto.setPadding(dp(14), dp(12), dp(14), dp(12))
-        btnAuto.isClickable = true
-        btnAuto.setOnClickListener {
-            auto = !auto
-            styleAuto()
-            if (auto) scheduleAuto() else handler.removeCallbacks(autoRun)
-        }
-        styleAuto()
-        val actions = LinearLayout(this)
-        actions.orientation = LinearLayout.HORIZONTAL
-        actions.addView(btnAnalyze, LinearLayout.LayoutParams(0, -2, 1f))
-        actions.addView(btnAuto, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
-        panel.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        panel.addView(btnAnalyze, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
-        // WIN / LOSS
+        btnTrack = toggle()
+        btnAuto = toggle()
+        styleToggle(btnTrack, "TRACK", false)
+        styleToggle(btnAuto, "AUTO", false)
+        btnTrack.setOnClickListener { setTracking(!tracking) }
+        btnAuto.setOnClickListener { setAuto(!auto) }
+        panel.addView(pair(btnTrack, btnAuto), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        // manual WIN / LOSS (only used when price tracking is off)
         resultRow = LinearLayout(this)
         resultRow.orientation = LinearLayout.HORIZONTAL
         resultRow.gravity = Gravity.CENTER_VERTICAL
         resultRow.visibility = View.GONE
-        resultRow.addView(Ui.text(this, "Trade result?", 12f, Ui.MUTED, true), LinearLayout.LayoutParams(0, -2, 1f))
+        resultRow.addView(Ui.text(this, "Result?", 11f, Ui.MUTED, true), LinearLayout.LayoutParams(0, -2, 1f))
         fun resBtn(label: String, color: Int, bg: String, code: String): TextView {
             val b = Ui.text(this, label, 12f, color, true)
             b.gravity = Gravity.CENTER
-            b.setPadding(dp(18), dp(8), dp(18), dp(8))
+            b.setPadding(dp(16), dp(7), dp(16), dp(7))
             b.background = Ui.rounded(this, Color.parseColor(bg), 12, color, 1)
             b.isClickable = true
             b.setOnClickListener {
@@ -305,12 +375,12 @@ class OverlayService : Service() {
         }
         resultRow.addView(resBtn("WIN", Ui.GREEN, "#2222C55E", "W"), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
         resultRow.addView(resBtn("LOSS", Ui.RED, "#22F43F5E", "L"), LinearLayout.LayoutParams(-2, -2))
-        panel.addView(resultRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        panel.addView(resultRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         // footer
-        tvStats = Ui.text(this, log.summary(), 11f, Ui.GREEN, true)
-        panel.addView(tvStats, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        tvStatus = Ui.text(this, "Open the chart in your trading app, then tap Analyze.", 10f, Ui.MUTED)
+        tvStats = Ui.text(this, log.summary(), 10f, Ui.GREEN, true)
+        panel.addView(tvStats, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        tvStatus = Ui.text(this, "Open the chart, then tap Analyze. Keep the price tag on the right uncovered.", 9f, Ui.MUTED)
         panel.addView(tvStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         panel.addView(
             Ui.text(this, "Strength = indicator agreement, not win probability. Demo use only.", 9f, Ui.MUTED),
@@ -318,11 +388,11 @@ class OverlayService : Service() {
         )
 
         panelLp = WindowManager.LayoutParams(
-            (resources.displayMetrics.widthPixels * 0.92f).toInt(), -2,
+            (resources.displayMetrics.widthPixels * PANEL_WIDTH).toInt(), -2,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(14); y = dp(120) }
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(6); y = dp(110) }
 
         draggable(header, panelLp, { panel }, null)
     }
@@ -378,23 +448,45 @@ class OverlayService : Service() {
         }
     }
 
-    private fun styleAuto() {
-        btnAuto.text = if (auto) "AUTO  ON" else "AUTO  OFF"
-        btnAuto.setTextColor(if (auto) Ui.GREEN else Ui.MUTED)
-        btnAuto.background = Ui.rounded(
-            this,
-            if (auto) Color.parseColor("#2222C55E") else Ui.CARD,
-            14, if (auto) Ui.GREEN else Ui.CARD_STROKE, 1
-        )
-    }
-
     private fun setBusy(b: Boolean) {
         busy = b
         btnAnalyze.text = if (b) "ANALYZING…" else "ANALYZE SCREENSHOT"
         btnAnalyze.alpha = if (b) 0.6f else 1f
     }
 
-    // ===================== Countdown + auto mode =====================
+    // ===================== Switches =====================
+
+    private fun setTracking(on: Boolean) {
+        tracking = on
+        styleToggle(btnTrack, "TRACK", on)
+        handler.removeCallbacks(priceTick)
+        if (on) {
+            noPrice = 0
+            handler.post(priceTick)
+            tvStatus.text = "Tracking the price every second. Trades are settled automatically."
+            resultRow.visibility = View.GONE
+        } else {
+            trades.clear()
+            tvPrice.setTextColor(Ui.TEXT)
+            tvTick.text = ""
+            tvStatus.text = "Price tracking off. Use WIN / LOSS to mark results by hand."
+            if (auto) setAuto(false)
+        }
+        updateTradeText()
+    }
+
+    private fun setAuto(on: Boolean) {
+        auto = on
+        styleToggle(btnAuto, "AUTO", on)
+        handler.removeCallbacks(autoRun)
+        if (on) {
+            if (!tracking) setTracking(true)      // results need the price feed
+            tvStatus.text = "AUTO: a signal is made ~5 s before every trade start."
+            scheduleAuto()
+        }
+    }
+
+    // ===================== Ticker: countdowns =====================
 
     private val tick = object : Runnable {
         override fun run() {
@@ -404,24 +496,169 @@ class OverlayService : Service() {
                     tvCount.text = "in %02d:%02d".format(s / 60, s % 60)
                     tvCount.setTextColor(if (s <= 10) Ui.GREEN else Ui.AMBER)
                 } else {
-                    tvCount.text = "entry passed"
+                    tvCount.text = "started"
                     tvCount.setTextColor(Ui.MUTED)
                 }
             }
+            updateTradeText()
             handler.postDelayed(this, 500)
         }
     }
 
+    // ===================== Price tracking (every 1 second) =====================
+
+    private val priceTick = object : Runnable {
+        override fun run() {
+            if (!tracking) return
+            handler.postDelayed(this, 1000)
+            if (busy || priceBusy) return                      // an analysis is using the screen right now
+            val ts = System.currentTimeMillis()
+            val img = reader?.acquireLatestImage()
+            if (img == null) {
+                // screen did not change since the last frame, so the price did not change either
+                val last = samples.lastOrNull()
+                if (last != null && ts - last.ts < 6_000L) onPrice(ts, last.s)
+                return
+            }
+            val strip = try { extractStrip(img) } finally { img.close() }
+            priceBusy = true
+            priceWorker.execute {
+                val s = runCatching { PriceReader.read(strip) }.getOrNull()
+                handler.post { priceBusy = false; onPrice(ts, s) }
+            }
+        }
+    }
+
+    /** Copies only the price-axis strip out of the frame (cheap enough to do every second). */
+    private fun extractStrip(img: Image): Bitmap {
+        val pl = img.planes[0]
+        val buf = pl.buffer
+        val rs = pl.rowStride
+        val ps = pl.pixelStride
+        val x0 = (img.width * STRIP_LEFT).toInt()
+        val y0 = (img.height * STRIP_TOP).toInt()
+        val y1 = (img.height * STRIP_BOTTOM).toInt()
+        val w = img.width - x0
+        val h = y1 - y0
+        val bytes = ByteArray(w * h * 4)
+        for (row in 0 until h) {
+            buf.position((y0 + row) * rs + x0 * ps)
+            buf.get(bytes, row * w * 4, w * 4)
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+        return bmp
+    }
+
+    private fun onPrice(ts: Long, s: String?) {
+        if (!tracking) return
+        val v = s?.toDoubleOrNull()
+        if (s == null || v == null) {
+            noPrice++
+            tvTick.text = "no price"
+            if (noPrice >= 3) tvStatus.text = "Price tag not found. Keep the blue price tag on the right edge uncovered (drag the panel left)."
+            return
+        }
+        val prev = samples.lastOrNull()
+        // reject OCR misreads: a >2% jump inside a few seconds is not a real tick
+        if (prev != null && ts - prev.ts < 15_000L && abs(v - prev.v) / prev.v > 0.02) { tvTick.text = "ignored"; return }
+        noPrice = 0
+        samples.addLast(Sample(ts, v, s))
+        while (samples.isNotEmpty() && ts - samples.first().ts > 20 * 60_000L) samples.removeFirst()
+
+        tvPrice.text = s
+        tvPrice.setTextColor(when {
+            prev == null || v == prev.v -> Ui.TEXT
+            v > prev.v -> Ui.GREEN
+            else -> Ui.RED
+        })
+        tvTick.text = if (prev == null || v == prev.v) "•" else if (v > prev.v) "▲" else "▼"
+        processTrades(ts)
+    }
+
+    private fun nearest(ts: Long): Sample? =
+        samples.minByOrNull { abs(it.ts - ts) }?.takeIf { abs(it.ts - ts) <= 2_500L }
+
+    private fun processTrades(now: Long) {
+        val it = trades.iterator()
+        while (it.hasNext()) {
+            val t = it.next()
+            if (t.sp == null && now >= t.startMs) t.sp = nearest(t.startMs)
+            if (t.ep == null && now >= t.endMs) t.ep = nearest(t.endMs)
+            when {
+                t.sp != null && t.ep != null -> { settle(t); it.remove() }
+                now > t.endMs + 6_000L -> {                    // missing price data: cannot decide
+                    log.setResult(t.logId, "?")
+                    tvLast.text = "LAST  ${t.dir}  not settled (price missing around start/end)"
+                    tvLast.setTextColor(Ui.AMBER)
+                    it.remove()
+                }
+            }
+        }
+        updateTradeText()
+    }
+
+    private fun settle(t: Trade) {
+        val sp = t.sp!!; val ep = t.ep!!
+        val diff = ep.v - sp.v
+        val res = when {
+            diff == 0.0 -> "T"
+            (diff > 0) == (t.dir == "UP") -> "W"
+            else -> "L"
+        }
+        log.setResult(t.logId, res)
+        log.setPrices(t.logId, sp.s, ep.s)
+        val dec = sp.s.substringAfter('.', "").length
+        val d = String.format(Locale.US, "%+." + dec + "f", diff)
+        val word = when (res) { "W" -> "WIN"; "L" -> "LOSS"; else -> "TIE (refund)" }
+        tvLast.text = "LAST  ${t.dir}  $word   ${sp.s} → ${ep.s}  ($d)"
+        tvLast.setTextColor(when (res) { "W" -> Ui.GREEN; "L" -> Ui.RED; else -> Ui.AMBER })
+        tvStats.text = log.summary()
+    }
+
+    private fun fmt(sec: Long): String { val s = max(0L, sec); return "%02d:%02d".format(s / 60, s % 60) }
+
+    private fun updateTradeText() {
+        if (!tracking) {
+            tvTrade.text = "Price tracking is off"
+            tvTrade.setTextColor(Ui.MUTED)
+            return
+        }
+        val t = trades.firstOrNull()
+        if (t == null) {
+            tvTrade.text = "No open trade"
+            tvTrade.setTextColor(Ui.MUTED)
+            return
+        }
+        val now = System.currentTimeMillis()
+        val arrow = if (t.dir == "UP") "▲" else "▼"
+        tvTrade.setTextColor(if (t.dir == "UP") Ui.GREEN else Ui.RED)
+        tvTrade.text = if (now < t.startMs)
+            "TRADE ${t.dir} $arrow  starts in ${fmt((t.startMs - now) / 1000)}"
+        else
+            "TRADE ${t.dir} $arrow  open @ ${t.sp?.s ?: "…"}  •  ends in ${fmt((t.endMs - now) / 1000)}"
+    }
+
+    // ===================== Auto mode =====================
+
     private val autoRun = Runnable { if (auto) analyze() }
 
-    /** Re-analyzes ~12 s before every new candle opens. */
+    /** Time until the next screenshot: CAPTURE_LEAD_MS before the next candle/trade start, on the platform clock. */
+    private fun nextAutoDelay(): Long {
+        if (lastCapMs <= 0L) return 500L                       // first run also syncs the platform clock
+        val now = System.currentTimeMillis()
+        val tfMs = (lockedTf ?: lastTfSec ?: 60) * 1000L
+        val platNowMs = lastPlatSec * 1000L + (now - lastCapMs)
+        val nextStart = (platNowMs / tfMs + 1) * tfMs
+        var delay = (nextStart - CAPTURE_LEAD_MS) - platNowMs
+        if (delay < 1_000L) delay += tfMs
+        return delay
+    }
+
     private fun scheduleAuto(retryMs: Long? = null) {
         handler.removeCallbacks(autoRun)
         if (!auto) return
-        val tfMs = (lockedTf ?: lastTfSec ?: 60) * 1000L
-        val delay = retryMs ?: if (entryEpoch <= 0L) 500L
-        else (entryEpoch + tfMs - 12_000L - System.currentTimeMillis()).coerceAtLeast(1_000L)
-        handler.postDelayed(autoRun, delay)
+        handler.postDelayed(autoRun, retryMs ?: nextAutoDelay())
     }
 
     // ===================== Capture + analysis =====================
@@ -490,11 +727,12 @@ class OverlayService : Service() {
     private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long, spacing: Float?) {
         info.asset?.let { lastAsset = it }
         info.payout?.let { lastPayout = it }
-        // timeframe: text on screen (M5) first, otherwise measured from candle spacing vs the time axis
+        info.tzMin?.let { lastTzMin = it }
+
+        // timeframe: text on screen first, otherwise measured from candle spacing vs the time axis
         val chartTf = if (info.pxPerSec != null && spacing != null) snapTf(spacing / info.pxPerSec) else null
         val detTf = info.tfSec ?: chartTf
         detTf?.let { lastTfSec = it }
-        info.tzMin?.let { lastTzMin = it }
 
         field(vAsset, info.asset, lastAsset, "Not found")
         field(vPayout, info.payout?.let { "$it%" }, lastPayout?.let { "$it%" }, "Not found")
@@ -513,6 +751,11 @@ class OverlayService : Service() {
         vTz.text = tzLabel(tzMin) + if (info.tzMin == null && lastTzMin == null) " (device)" else ""
         vTz.setTextColor(if (info.tzMin != null) Ui.CYAN else Ui.AMBER)
 
+        // keep the platform clock in sync (used by the entry time and by auto mode)
+        lastCapMs = capMs
+        lastTzUsed = tzMin
+        lastPlatSec = info.clockSec ?: (((capMs + tzMin * 60_000L) / 1000L) % 86_400L).toInt()
+
         if (sig == null) {
             tvDir.text = "—"; tvDir.setTextColor(Ui.MUTED)
             tvPct.text = "—"
@@ -524,10 +767,6 @@ class OverlayService : Service() {
             return
         }
 
-        // entry time: next candle open, in the platform's own clock / time zone
-        lastCapMs = capMs
-        lastTzUsed = tzMin
-        lastPlatSec = info.clockSec ?: (((capMs + tzMin * 60_000L) / 1000L) % 86_400L).toInt()
         updateEntry(tfSec)
 
         val color = when (sig.direction) { "UP" -> Ui.GREEN; "DOWN" -> Ui.RED; else -> Ui.MUTED }
@@ -539,21 +778,31 @@ class OverlayService : Service() {
         tvStatus.text = if (info.clockSec == null) "Platform clock not read, used device time." else "Synced to platform clock."
 
         if (sig.direction != "NEUTRAL") {
-            pendingId = log.add(sig.direction, sig.strength)
-            resultRow.visibility = View.VISIBLE
+            val dup = trades.any { abs(it.startMs - entryEpoch) < 2_000L }
+            if (dup) {
+                tvStatus.text = "A trade for this candle is already tracked."
+            } else {
+                pendingId = log.add(sig.direction, sig.strength)
+                if (tracking) {
+                    // trade starts at the next candle open and lasts one timeframe
+                    trades.add(Trade(pendingId, sig.direction, entryEpoch, entryEpoch + tfSec * 1000L))
+                    resultRow.visibility = View.GONE
+                } else resultRow.visibility = View.VISIBLE
+            }
         } else resultRow.visibility = View.GONE
         tvStats.text = log.summary()
+        updateTradeText()
         scheduleAuto()
     }
 
-    /** Recomputes entry time + countdown from the last capture (also used when the timeframe is changed by hand). */
+    /** Entry time + countdown from the last capture (also used when the timeframe is changed by hand). */
     private fun updateEntry(tfSec: Int) {
         if (lastCapMs <= 0L) return
         val nextSec = (lastPlatSec / tfSec + 1) * tfSec
         entryEpoch = lastCapMs + (nextSec - lastPlatSec) * 1000L
         val hh = (nextSec / 3600) % 24; val mm = (nextSec / 60) % 60; val ss = nextSec % 60
         val clockTxt = if (tfSec < 60) "%02d:%02d:%02d".format(hh, mm, ss) else "%02d:%02d".format(hh, mm)
-        tvEntry.text = "ENTRY  $clockTxt  (${tzLabel(lastTzUsed)})"
+        tvEntry.text = "ENTRY  $clockTxt"
     }
 
     private fun medianSpacing(c: List<Candle>): Float? {
@@ -580,7 +829,7 @@ class OverlayService : Service() {
         runCatching { wm.removeView(panel) }
         runCatching { wm.removeView(bubble) }
         display?.release(); reader?.close(); projection?.stop()
-        worker.shutdown()
+        worker.shutdown(); priceWorker.shutdown()
         super.onDestroy()
     }
 }

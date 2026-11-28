@@ -2,10 +2,12 @@ package com.example.chartbot
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -38,6 +40,11 @@ object ScreenReader {
             .addOnSuccessListener { done(parse(it)) }
             .addOnFailureListener { done(ScreenInfo()) }
     }
+
+    /** Blocking OCR. Call ONLY from a background thread. */
+    fun readTextSync(bmp: Bitmap): Text? = try {
+        Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, 0)), 4, TimeUnit.SECONDS)
+    } catch (e: Exception) { null }
 
     private fun dist(a: Rect, b: Rect) = abs(a.centerX() - b.centerX()) + abs(a.centerY() - b.centerY())
 
