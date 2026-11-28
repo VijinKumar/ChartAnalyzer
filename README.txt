@@ -6,3 +6,9 @@ Auto-detected from the screen (on-device OCR): asset, payout %, timeframe (M1/M5
 Tap the TIMEFRAME chip to set it manually, long-press to go back to auto.
 AUTO mode re-analyzes ~12 s before each new candle.
 Tune detection: Config + classify() in CandleExtractor.kt, regexes in ScreenReader.kt.
+
+CWRV strategy (from the PDF "Candle Wicks Reading with Volume")
+- The app reads the last 3 candles (wicks, colours) and the volume bars under them: Cwrv.kt (rules), VolumeExtractor.kt (bars).
+- The Volume indicator MUST be switched on in the trading app, otherwise no signal is given.
+- Rule 1 (similar / one-side / opposite wicks), Rule 2 + "123" (colour change), Rule 3 (length), Official/Unofficial 123.
+- LAST TRADE card shows WIN / LOSS / TIE of the most recent trade plus the last 8 results.

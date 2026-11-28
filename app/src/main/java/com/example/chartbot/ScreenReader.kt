@@ -17,7 +17,8 @@ data class ScreenInfo(
     val tfSec: Int? = null,        // timeframe written as text (M5, S30 ...)
     val tzMin: Int? = null,
     val clockSec: Int? = null,     // platform clock (seconds since midnight)
-    val pxPerSec: Float? = null    // chart time-axis scale: pixels per second
+    val pxPerSec: Float? = null,   // chart time-axis scale: pixels per second
+    val axisTop: Int? = null       // top of the time-axis labels = bottom edge of the chart pane
 )
 
 /** Reads the trading app's own text from a screenshot (on-device OCR, no internet). */
@@ -49,7 +50,7 @@ object ScreenReader {
     private fun dist(a: Rect, b: Rect) = abs(a.centerX() - b.centerX()) + abs(a.centerY() - b.centerY())
 
     private class Cand(val name: String, val box: Rect?)
-    private class Lbl(val min: Int, val cx: Int, val cy: Int)
+    private class Lbl(val min: Int, val cx: Int, val cy: Int, val top: Int)
 
     private fun parse(t: Text): ScreenInfo {
         val lines = t.textBlocks.flatMap { it.lines }
@@ -152,7 +153,7 @@ object ScreenReader {
         for (l in lines) {
             val m = AXIS.find(l.text.trim()) ?: continue
             val bb = l.boundingBox ?: continue
-            labels.add(Lbl(m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt(), bb.centerX(), bb.centerY()))
+            labels.add(Lbl(m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt(), bb.centerX(), bb.centerY(), bb.top))
         }
         var pxPerSec: Float? = null
         var best: List<Lbl> = emptyList()
@@ -171,6 +172,7 @@ object ScreenReader {
             if (rates.isNotEmpty()) pxPerSec = rates.sorted()[rates.size / 2]
         }
 
-        return ScreenInfo(asset, payout, tf, tz, clock, pxPerSec)
+        val axisTop = if (best.size >= 3) best.minOf { it.top } else null
+        return ScreenInfo(asset, payout, tf, tz, clock, pxPerSec, axisTop)
     }
 }

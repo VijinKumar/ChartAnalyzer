@@ -20,7 +20,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -89,6 +92,8 @@ class OverlayService : Service() {
     private lateinit var tvTick: TextView
     private lateinit var tvTrade: TextView
     private lateinit var tvLast: TextView
+    private lateinit var tvLastRes: TextView
+    private lateinit var tvHist: TextView
     private lateinit var btnAnalyze: TextView
     private lateinit var btnAuto: TextView
     private lateinit var btnTrack: TextView
@@ -119,6 +124,7 @@ class OverlayService : Service() {
     // price tracking + trades
     private val samples = ArrayDeque<Sample>()
     private val trades = ArrayList<Trade>()
+    private val history = ArrayList<String>()      // last results: W / L / T / ?
     private var priceBusy = false
     private var noPrice = 0
 
@@ -290,7 +296,7 @@ class OverlayService : Service() {
         val right = LinearLayout(this)
         right.orientation = LinearLayout.VERTICAL
         right.gravity = Gravity.END
-        right.addView(Ui.text(this, "STRENGTH", 9f, Ui.MUTED, true))
+        right.addView(Ui.text(this, "CWRV RULE SCORE", 9f, Ui.MUTED, true))
         tvPct = Ui.text(this, "—", 22f, Ui.CYAN, true)
         right.addView(tvPct)
         top.addView(right, LinearLayout.LayoutParams(-2, -2))
@@ -337,8 +343,21 @@ class OverlayService : Service() {
         pc.addView(prow)
         tvTrade = Ui.text(this, "Price tracking is off", 11f, Ui.MUTED, true)
         pc.addView(tvTrade, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-        tvLast = Ui.text(this, "", 10f, Ui.MUTED)
+        val lastRow = LinearLayout(this)
+        lastRow.orientation = LinearLayout.HORIZONTAL
+        lastRow.gravity = Gravity.CENTER_VERTICAL
+        val ll = LinearLayout(this)
+        ll.orientation = LinearLayout.VERTICAL
+        ll.addView(Ui.text(this, "LAST TRADE", 9f, Ui.MUTED, true))
+        tvLastRes = Ui.text(this, "—", 22f, Ui.MUTED, true)
+        ll.addView(tvLastRes)
+        lastRow.addView(ll, LinearLayout.LayoutParams(0, -2, 1f))
+        tvHist = Ui.text(this, "", 14f, Ui.MUTED, true)
+        lastRow.addView(tvHist)
+        pc.addView(lastRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        tvLast = Ui.text(this, "No trade finished yet", 10f, Ui.MUTED)
         pc.addView(tvLast, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        restoreLast()
         panel.addView(pc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         // buttons
@@ -368,6 +387,7 @@ class OverlayService : Service() {
             b.isClickable = true
             b.setOnClickListener {
                 log.setResult(pendingId, code)
+                showLast(code, "marked by hand")
                 resultRow.visibility = View.GONE
                 tvStats.text = log.summary()
             }
@@ -383,7 +403,7 @@ class OverlayService : Service() {
         tvStatus = Ui.text(this, "Open the chart, then tap Analyze. Keep the price tag on the right uncovered.", 9f, Ui.MUTED)
         panel.addView(tvStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         panel.addView(
-            Ui.text(this, "Strength = indicator agreement, not win probability. Demo use only.", 9f, Ui.MUTED),
+            Ui.text(this, "Score = which CWRV rule fired (Rule 1: 75-80, 123: 70-85, Rule 3: 60). It is not a win probability. Demo only.", 9f, Ui.MUTED),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
         )
 
@@ -589,8 +609,7 @@ class OverlayService : Service() {
                 t.sp != null && t.ep != null -> { settle(t); it.remove() }
                 now > t.endMs + 6_000L -> {                    // missing price data: cannot decide
                     log.setResult(t.logId, "?")
-                    tvLast.text = "LAST  ${t.dir}  not settled (price missing around start/end)"
-                    tvLast.setTextColor(Ui.AMBER)
+                    showLast("?", "${t.dir}  price missing around start/end, mark it by hand")
                     it.remove()
                 }
             }
@@ -610,10 +629,42 @@ class OverlayService : Service() {
         log.setPrices(t.logId, sp.s, ep.s)
         val dec = sp.s.substringAfter('.', "").length
         val d = String.format(Locale.US, "%+." + dec + "f", diff)
-        val word = when (res) { "W" -> "WIN"; "L" -> "LOSS"; else -> "TIE (refund)" }
-        tvLast.text = "LAST  ${t.dir}  $word   ${sp.s} → ${ep.s}  ($d)"
-        tvLast.setTextColor(when (res) { "W" -> Ui.GREEN; "L" -> Ui.RED; else -> Ui.AMBER })
+        showLast(res, "${t.dir}   ${sp.s} → ${ep.s}   ($d)")
         tvStats.text = log.summary()
+    }
+
+    private fun resWord(r: String) = when (r) { "W" -> "WIN ✓"; "L" -> "LOSS ✗"; "T" -> "TIE"; else -> "NOT SETTLED" }
+    private fun resColor(r: String) = when (r) { "W" -> Ui.GREEN; "L" -> Ui.RED; "T" -> Ui.AMBER; else -> Ui.MUTED }
+
+    private fun renderHist() {
+        val sb = SpannableStringBuilder()
+        for (h in history) {
+            val st = sb.length
+            sb.append("● ")
+            sb.setSpan(ForegroundColorSpan(resColor(h)), st, st + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        tvHist.text = sb
+    }
+
+    /** Shows the result of the trade that just finished, big, plus the last 8 results as coloured dots. */
+    private fun showLast(res: String, info: String) {
+        tvLastRes.text = resWord(res)
+        tvLastRes.setTextColor(if (res == "?") Ui.AMBER else resColor(res))
+        tvLast.text = info
+        tvLast.setTextColor(Ui.MUTED)
+        history.add(res)
+        while (history.size > 8) history.removeAt(0)
+        renderHist()
+    }
+
+    private fun restoreLast() {
+        history.clear()
+        history.addAll(log.recent(8))
+        renderHist()
+        val last = history.lastOrNull { it != "?" } ?: return
+        tvLastRes.text = resWord(last)
+        tvLastRes.setTextColor(resColor(last))
+        tvLast.text = "from the previous session"
     }
 
     private fun fmt(sec: Long): String { val s = max(0L, sec); return "%02d:%02d".format(s / 60, s % 60) }
@@ -688,12 +739,18 @@ class OverlayService : Service() {
 
         worker.execute {
             val candles = CandleExtractor.extract(bmp)
-            val sig = Analyzer.analyze(candles)
             val spacing = medianSpacing(candles)
             handler.post {
                 ScreenReader.read(bmp) { info ->
-                    render(info, sig, candles.size, capMs, spacing)
-                    setBusy(false)
+                    worker.execute {
+                        // CWRV: volume bars under the candles + the wick / volume rules from the PDF
+                        val vols = VolumeExtractor.extract(bmp, candles, info.axisTop)
+                        val sig = Cwrv.analyze(candles, vols)
+                        handler.post {
+                            render(info, sig, candles.size, capMs, spacing)
+                            setBusy(false)
+                        }
+                    }
                 }
             }
         }
@@ -761,7 +818,7 @@ class OverlayService : Service() {
             tvPct.text = "—"
             setBar(0, Ui.MUTED)
             tvWhy.text = ""
-            tvStatus.text = "Only $n candles found (need 12+). Zoom the chart out or adjust Config in CandleExtractor.kt."
+            tvStatus.text = "Only $n candles found (CWRV needs at least 5). Zoom the chart out or adjust Config in CandleExtractor.kt."
             resultRow.visibility = View.GONE
             scheduleAuto(10_000L)
             return
@@ -772,10 +829,15 @@ class OverlayService : Service() {
         val color = when (sig.direction) { "UP" -> Ui.GREEN; "DOWN" -> Ui.RED; else -> Ui.MUTED }
         tvDir.text = when (sig.direction) { "UP" -> "UP ▲"; "DOWN" -> "DOWN ▼"; else -> "NEUTRAL" }
         tvDir.setTextColor(color)
-        tvPct.text = "${sig.strength}%"
+        tvPct.text = "${sig.strength}"
         setBar(sig.strength, color)
         tvWhy.text = "$n candles  •  " + sig.reasons.joinToString("  •  ")
         tvStatus.text = if (info.clockSec == null) "Platform clock not read, used device time." else "Synced to platform clock."
+        if (sig.direction == "NEUTRAL") tvStatus.text = sig.reasons.firstOrNull() ?: "No CWRV setup."
+        else {
+            val left = (entryEpoch - capMs) / 1000L
+            if (left > 15L) tvStatus.text = "Last candle is still forming (${left}s left). CWRV is most reliable in the last 5-10 s."
+        }
 
         if (sig.direction != "NEUTRAL") {
             val dup = trades.any { abs(it.startMs - entryEpoch) < 2_000L }

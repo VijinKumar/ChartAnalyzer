@@ -37,6 +37,9 @@ class SignalLog(ctx: Context) {
         if (id in rows.indices) { rows[id].sp = start; rows[id].ep = end; save() }
     }
 
+    /** Newest [n] results (W / L / T / ?), oldest first. */
+    fun recent(n: Int): List<String> = rows.takeLast(n).map { it.result }
+
     fun summary(): String {
         val done = rows.filter { it.result == "W" || it.result == "L" }
         if (done.isEmpty()) return "Real win rate: no results yet"
