@@ -24,7 +24,7 @@ object CandleExtractor {
         val hsv = FloatArray(3)
         Color.colorToHSV(p, hsv)
         val h = hsv[0]; val s = hsv[1]; val v = hsv[2]
-        if (s < 0.55f || v < 0.65f) return NONE   // faded "ghost" candles and background are skipped
+        if (s < 0.55f || v < 0.50f) return NONE   // faded "ghost" candles and background are skipped (dark-green candles are ~63 % bright)
         return when {
             h in 95f..160f -> GREEN
             h <= 18f || h >= 345f -> RED

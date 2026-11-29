@@ -737,20 +737,17 @@ class OverlayService : Service() {
         img.close()
         cur?.visibility = View.VISIBLE
 
-        worker.execute {
-            val candles = CandleExtractor.extract(bmp)
-            val spacing = medianSpacing(candles)
-            handler.post {
-                ScreenReader.read(bmp) { info ->
-                    worker.execute {
-                        // CWRV: volume bars under the candles + the wick / volume rules from the PDF
-                        val vols = VolumeExtractor.extract(bmp, candles, info.axisTop)
-                        val sig = Cwrv.analyze(candles, vols)
-                        handler.post {
-                            render(info, sig, candles.size, capMs, spacing)
-                            setBusy(false)
-                        }
-                    }
+        // 1) read the text (time axis, asset ...)  2) find the volume strip  3) candles above it  4) volume per candle  5) CWRV rules
+        ScreenReader.read(bmp) { info ->
+            worker.execute {
+                val pane = VolumeExtractor.findPane(bmp, info.axisTop)
+                val candles = CandleExtractor.extract(bmp, VolumeExtractor.candleRegion(bmp, pane))
+                val spacing = medianSpacing(candles)
+                val vols = VolumeExtractor.extract(bmp, candles, pane)
+                val sig = Cwrv.analyze(candles, vols)
+                handler.post {
+                    render(info, sig, candles.size, capMs, spacing)
+                    setBusy(false)
                 }
             }
         }
