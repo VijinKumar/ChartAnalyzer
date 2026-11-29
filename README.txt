@@ -12,3 +12,7 @@ CWRV strategy (from the PDF "Candle Wicks Reading with Volume")
 - The Volume indicator MUST be switched on in the trading app, otherwise no signal is given.
 - Rule 1 (similar / one-side / opposite wicks), Rule 2 + "123" (colour change), Rule 3 (length), Official/Unofficial 123.
 - LAST TRADE card shows WIN / LOSS / TIE of the most recent trade plus the last 8 results.
+
+Trend filter (Trend.kt)
+- TREND = straight-line drift + EMA5/EMA13 + last 5 vs previous 5 closes; at least 2 of 3 votes must agree (UP / DOWN), else SIDEWAYS.
+- With TREND FILTER ON a CWRV signal is only given when it points WITH the trend. Against the trend, or in a sideways market, the status line says "Skipped".

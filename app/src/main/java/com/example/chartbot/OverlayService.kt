@@ -97,6 +97,8 @@ class OverlayService : Service() {
     private lateinit var btnAnalyze: TextView
     private lateinit var btnAuto: TextView
     private lateinit var btnTrack: TextView
+    private lateinit var btnTrendF: TextView
+    private lateinit var tvTrend: TextView
     private lateinit var barFill: View
     private lateinit var barRest: View
     private lateinit var resultRow: LinearLayout
@@ -120,6 +122,7 @@ class OverlayService : Service() {
     // switches
     private var auto = false
     private var tracking = false
+    @Volatile private var trendFilter = true     // only signals that agree with the trend
 
     // price tracking + trades
     private val samples = ArrayDeque<Sample>()
@@ -311,6 +314,9 @@ class OverlayService : Service() {
         bar.addView(barRest, LinearLayout.LayoutParams(0, -1, 100f))
         card.addView(bar, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(6) })
 
+        tvTrend = Ui.text(this, "TREND  —", 11f, Ui.MUTED, true)
+        card.addView(tvTrend, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+
         val entryRow = LinearLayout(this)
         entryRow.orientation = LinearLayout.HORIZONTAL
         entryRow.gravity = Gravity.CENTER_VERTICAL
@@ -372,6 +378,14 @@ class OverlayService : Service() {
         btnTrack.setOnClickListener { setTracking(!tracking) }
         btnAuto.setOnClickListener { setAuto(!auto) }
         panel.addView(pair(btnTrack, btnAuto), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        btnTrendF = toggle()
+        styleToggle(btnTrendF, "TREND FILTER", true)
+        btnTrendF.setOnClickListener {
+            trendFilter = !trendFilter
+            styleToggle(btnTrendF, "TREND FILTER", trendFilter)
+        }
+        panel.addView(btnTrendF, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
         // manual WIN / LOSS (only used when price tracking is off)
         resultRow = LinearLayout(this)
@@ -744,9 +758,11 @@ class OverlayService : Service() {
                 val candles = CandleExtractor.extract(bmp, VolumeExtractor.candleRegion(bmp, pane))
                 val spacing = medianSpacing(candles)
                 val vols = VolumeExtractor.extract(bmp, candles, pane)
-                val sig = Cwrv.analyze(candles, vols)
+                val raw = Cwrv.analyze(candles, vols)
+                val trend = Trend.analyze(candles)
+                val sig = if (trendFilter) Trend.filter(raw, trend) else raw   // never trade against the trend
                 handler.post {
-                    render(info, sig, candles.size, capMs, spacing)
+                    render(info, sig, candles.size, capMs, spacing, trend)
                     setBusy(false)
                 }
             }
@@ -778,7 +794,7 @@ class OverlayService : Service() {
         }
     }
 
-    private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long, spacing: Float?) {
+    private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long, spacing: Float?, trend: Trend.Result) {
         info.asset?.let { lastAsset = it }
         info.payout?.let { lastPayout = it }
         info.tzMin?.let { lastTzMin = it }
@@ -809,6 +825,9 @@ class OverlayService : Service() {
         lastCapMs = capMs
         lastTzUsed = tzMin
         lastPlatSec = info.clockSec ?: (((capMs + tzMin * 60_000L) / 1000L) % 86_400L).toInt()
+
+        tvTrend.text = "TREND  ${trend.label}" + (if (trendFilter) "" else "   (filter off)")
+        tvTrend.setTextColor(when { trend.dir > 0 -> Ui.GREEN; trend.dir < 0 -> Ui.RED; else -> Ui.AMBER })
 
         if (sig == null) {
             tvDir.text = "—"; tvDir.setTextColor(Ui.MUTED)
