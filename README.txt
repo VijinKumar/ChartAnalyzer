@@ -16,3 +16,9 @@ CWRV strategy (from the PDF "Candle Wicks Reading with Volume")
 Trend filter (Trend.kt)
 - TREND = straight-line drift + EMA5/EMA13 + last 5 vs previous 5 closes; at least 2 of 3 votes must agree (UP / DOWN), else SIDEWAYS.
 - With TREND FILTER ON a CWRV signal is only given when it points WITH the trend. Against the trend, or in a sideways market, the status line says "Skipped".
+
+STRATEGY LAB (Strategies.kt, Lab.kt)
+- Six strategies are scored on every scan: CWRV, Pullback, RSI+BB, Engulf S/R and two controls (Follow last, Fade last).
+- Each is replayed over the candles on screen and compared with the candle that really followed (one-candle trade). Every candle is counted once.
+- A strategy is PROVEN only with 100+ results and a win rate whose 99.5 % lower bound is above the break-even of the payout (76 % -> 56.8 %).
+- Signals are shown only from PROVEN strategies. SHOW UNPROVEN displays the best untested one, clearly labelled. Zoom the chart out (40+ candles) to learn faster.

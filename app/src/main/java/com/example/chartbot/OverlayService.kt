@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -35,6 +36,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.io.File
 import java.util.TimeZone
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -98,6 +100,12 @@ class OverlayService : Service() {
     private lateinit var btnAuto: TextView
     private lateinit var btnTrack: TextView
     private lateinit var btnTrendF: TextView
+    private lateinit var lab: Lab
+    private lateinit var labRows: List<TextView>
+    private lateinit var tvLabHead: TextView
+    private lateinit var tvLabNote: TextView
+    private lateinit var btnUnproven: TextView
+    private lateinit var btnReset: TextView
     private lateinit var tvTrend: TextView
     private lateinit var barFill: View
     private lateinit var barRest: View
@@ -122,6 +130,7 @@ class OverlayService : Service() {
     // switches
     private var auto = false
     private var tracking = false
+    @Volatile private var showUnproven = false   // also show signals from strategies without a proven edge
     @Volatile private var trendFilter = true     // only signals that agree with the trend
 
     // price tracking + trades
@@ -145,6 +154,7 @@ class OverlayService : Service() {
 
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         log = SignalLog(this)
+        lab = Lab(File(filesDir, "lab.csv"))
         setupProjection(code, data)
         buildBubble()
         buildPanel()
@@ -299,7 +309,7 @@ class OverlayService : Service() {
         val right = LinearLayout(this)
         right.orientation = LinearLayout.VERTICAL
         right.gravity = Gravity.END
-        right.addView(Ui.text(this, "CWRV RULE SCORE", 9f, Ui.MUTED, true))
+        right.addView(Ui.text(this, "STRATEGY WIN %", 9f, Ui.MUTED, true))
         tvPct = Ui.text(this, "—", 22f, Ui.CYAN, true)
         right.addView(tvPct)
         top.addView(right, LinearLayout.LayoutParams(-2, -2))
@@ -366,6 +376,43 @@ class OverlayService : Service() {
         restoreLast()
         panel.addView(pc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
+        // ---- STRATEGY LAB card ----
+        val lc = LinearLayout(this)
+        lc.orientation = LinearLayout.VERTICAL
+        lc.background = Ui.rounded(this, Ui.CARD_DARK, 16, Ui.CARD_STROKE, 1)
+        lc.setPadding(dp(12), dp(10), dp(12), dp(10))
+        lc.addView(Ui.text(this, "STRATEGY LAB  (scored on every scan)", 9f, Ui.MUTED, true))
+        tvLabHead = Ui.text(this, "", 10f, Ui.AMBER, true)
+        lc.addView(tvLabHead, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        val rows = ArrayList<TextView>()
+        for (st in Strategies.all) {
+            val r = Ui.text(this, "", 10f, Ui.TEXT, true)
+            r.typeface = Typeface.MONOSPACE
+            rows.add(r)
+            lc.addView(r, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
+        }
+        labRows = rows
+        tvLabNote = Ui.text(this, "", 9f, Ui.MUTED)
+        lc.addView(tvLabNote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        btnUnproven = toggle()
+        styleToggle(btnUnproven, "SHOW UNPROVEN", false)
+        btnUnproven.setOnClickListener {
+            showUnproven = !showUnproven
+            styleToggle(btnUnproven, "SHOW UNPROVEN", showUnproven)
+        }
+        btnReset = toggle()
+        btnReset.text = "RESET LAB (hold)"
+        btnReset.setTextColor(Ui.MUTED)
+        btnReset.background = Ui.rounded(this, Ui.CARD, 14, Ui.CARD_STROKE, 1)
+        btnReset.setOnLongClickListener {
+            lab.reset()
+            refreshLab(lastTfSec ?: 60, lastPayout, "Lab cleared.")
+            true
+        }
+        lc.addView(pair(btnUnproven, btnReset), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        panel.addView(lc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        refreshLab(lastTfSec ?: 60, lastPayout, "Zoom the chart out (40+ candles) so the lab learns faster.")
+
         // buttons
         btnAnalyze = Ui.button(this, "ANALYZE SCREENSHOT", Ui.CYAN, Ui.BLUE, Color.parseColor("#04111F"))
         btnAnalyze.setOnClickListener { analyze() }
@@ -384,6 +431,7 @@ class OverlayService : Service() {
         btnTrendF.setOnClickListener {
             trendFilter = !trendFilter
             styleToggle(btnTrendF, "TREND FILTER", trendFilter)
+            refreshLab(lastTfSec ?: 60, lastPayout, "")
         }
         panel.addView(btnTrendF, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
@@ -417,7 +465,7 @@ class OverlayService : Service() {
         tvStatus = Ui.text(this, "Open the chart, then tap Analyze. Keep the price tag on the right uncovered.", 9f, Ui.MUTED)
         panel.addView(tvStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         panel.addView(
-            Ui.text(this, "Score = which CWRV rule fired (Rule 1: 75-80, 123: 70-85, Rule 3: 60). It is not a win probability. Demo only.", 9f, Ui.MUTED),
+            Ui.text(this, "Win % = how often this strategy was right in the STRATEGY LAB. Break-even depends on the payout. Demo only.", 9f, Ui.MUTED),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
         )
 
@@ -758,11 +806,9 @@ class OverlayService : Service() {
                 val candles = CandleExtractor.extract(bmp, VolumeExtractor.candleRegion(bmp, pane))
                 val spacing = medianSpacing(candles)
                 val vols = VolumeExtractor.extract(bmp, candles, pane)
-                val raw = Cwrv.analyze(candles, vols)
                 val trend = Trend.analyze(candles)
-                val sig = if (trendFilter) Trend.filter(raw, trend) else raw   // never trade against the trend
                 handler.post {
-                    render(info, sig, candles.size, capMs, spacing, trend)
+                    render(info, candles, vols, capMs, spacing, trend)
                     setBusy(false)
                 }
             }
@@ -794,7 +840,8 @@ class OverlayService : Service() {
         }
     }
 
-    private fun render(info: ScreenInfo, sig: Signal?, n: Int, capMs: Long, spacing: Float?, trend: Trend.Result) {
+    private fun render(info: ScreenInfo, candles: List<Candle>, vols: List<Float?>, capMs: Long, spacing: Float?, trend: Trend.Result) {
+        val n = candles.size
         info.asset?.let { lastAsset = it }
         info.payout?.let { lastPayout = it }
         info.tzMin?.let { lastTzMin = it }
@@ -829,12 +876,29 @@ class OverlayService : Service() {
         tvTrend.text = "TREND  ${trend.label}" + (if (trendFilter) "" else "   (filter off)")
         tvTrend.setTextColor(when { trend.dir > 0 -> Ui.GREEN; trend.dir < 0 -> Ui.RED; else -> Ui.AMBER })
 
+        // ---- STRATEGY LAB: score every strategy on the candles on screen, then show a signal only from a proven one ----
+        val payout = info.payout ?: lastPayout
+        var sig: Signal? = null
+        var labNote = ""
+        if (n >= 5) {
+            val openSec = (lastPlatSec / tfSec) * tfSec               // open of the newest (forming) candle, platform clock
+            val phase = lastPlatSec - openSec
+            val dayIdx = Math.floorDiv(capMs + tzMin * 60_000L, 86_400_000L)
+            if (phase >= 3 && phase <= tfSec - 1) {
+                val added = lab.walkForward(candles, vols, tfSec, dayIdx * 86_400L + openSec)
+                labNote = "+$added new results from this scan."
+            } else labNote = "Not scoring this scan (a candle was just opening or closing)."
+            val pick = lab.pick(Strategies.live(candles, vols), tfSec, payout, trendFilter, showUnproven)
+            sig = pick.signal ?: Signal("NEUTRAL", 0, listOf(pick.message))
+        }
+        refreshLab(tfSec, payout, labNote)
+
         if (sig == null) {
             tvDir.text = "—"; tvDir.setTextColor(Ui.MUTED)
             tvPct.text = "—"
             setBar(0, Ui.MUTED)
             tvWhy.text = ""
-            tvStatus.text = "Only $n candles found (CWRV needs at least 5). Zoom the chart out or adjust Config in CandleExtractor.kt."
+            tvStatus.text = "Only $n candles found (need at least 5). Zoom the chart out or adjust Config in CandleExtractor.kt."
             resultRow.visibility = View.GONE
             scheduleAuto(10_000L)
             return
@@ -845,14 +909,14 @@ class OverlayService : Service() {
         val color = when (sig.direction) { "UP" -> Ui.GREEN; "DOWN" -> Ui.RED; else -> Ui.MUTED }
         tvDir.text = when (sig.direction) { "UP" -> "UP ▲"; "DOWN" -> "DOWN ▼"; else -> "NEUTRAL" }
         tvDir.setTextColor(color)
-        tvPct.text = "${sig.strength}"
+        tvPct.text = "${sig.strength}%"
         setBar(sig.strength, color)
         tvWhy.text = "$n candles  •  " + sig.reasons.joinToString("  •  ")
         tvStatus.text = if (info.clockSec == null) "Platform clock not read, used device time." else "Synced to platform clock."
         if (sig.direction == "NEUTRAL") tvStatus.text = sig.reasons.firstOrNull() ?: "No CWRV setup."
         else {
             val left = (entryEpoch - capMs) / 1000L
-            if (left > 15L) tvStatus.text = "Last candle is still forming (${left}s left). CWRV is most reliable in the last 5-10 s."
+            if (left > 15L) tvStatus.text = "Last candle is still forming (${left}s left). Signals are most reliable in the last 5-10 s."
         }
 
         if (sig.direction != "NEUTRAL") {
@@ -881,6 +945,27 @@ class OverlayService : Service() {
         val hh = (nextSec / 3600) % 24; val mm = (nextSec / 60) % 60; val ss = nextSec % 60
         val clockTxt = if (tfSec < 60) "%02d:%02d:%02d".format(hh, mm, ss) else "%02d:%02d".format(hh, mm)
         tvEntry.text = "ENTRY  $clockTxt"
+    }
+
+    private fun refreshLab(tfSec: Int, payout: Int?, note: String) {
+        if (!::labRows.isInitialized) return
+        val variant = if (trendFilter) 1 else 0
+        val be = Lab.breakeven(payout ?: 80)
+        tvLabHead.text = "Break-even %.1f%% at %s payout  •  %s%s".format(
+            be * 100, if (payout != null) "$payout%" else "80% (assumed)", tfLabel(tfSec), if (trendFilter) "  •  trend filter on" else "")
+        for ((i, s) in Strategies.all.withIndex()) {
+            val st = lab.stat(s.name, variant, tfSec)
+            val pct = if (st.n == 0) "  -" else "%3d".format(Math.round(st.rate * 100).toInt())
+            val (status, color) = when {
+                lab.isProven(st, be) -> "PROVEN ✓" to Ui.GREEN
+                st.n < 30 -> "testing" to Ui.MUTED
+                st.rate < be -> "below BE" to Ui.RED
+                else -> "unproven" to Ui.AMBER
+            }
+            labRows[i].text = "${s.name.padEnd(11)} n=${st.n.toString().padStart(4)} ${pct}%  $status"
+            labRows[i].setTextColor(color)
+        }
+        if (note.isNotEmpty()) tvLabNote.text = note
     }
 
     private fun medianSpacing(c: List<Candle>): Float? {
