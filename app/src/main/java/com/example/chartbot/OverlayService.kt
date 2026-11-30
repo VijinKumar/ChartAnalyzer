@@ -26,6 +26,7 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.DisplayMetrics
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -97,6 +98,13 @@ class OverlayService : Service() {
     private lateinit var tvLastRes: TextView
     private lateinit var tvHist: TextView
     private lateinit var btnAnalyze: TextView
+    private lateinit var sAsset: TextView
+    private lateinit var sPayout: TextView
+    private lateinit var sDir: TextView
+    private lateinit var sWin: TextView
+    private lateinit var sEntry: TextView
+    private lateinit var sTf: TextView
+    private var lastPickName: String? = null
     private lateinit var btnAuto: TextView
     private lateinit var btnTrack: TextView
     private lateinit var btnTrendF: TextView
@@ -245,51 +253,91 @@ class OverlayService : Service() {
     private fun buildPanel() {
         panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
-        panel.background = Ui.rounded(this, Ui.BG, 22, Color.parseColor("#4422D3EE"), 1)
-        panel.setPadding(dp(12), dp(10), dp(12), dp(12))
+        panel.background = Ui.rounded(this, Color.parseColor("#F2121A2C"), 28, Color.parseColor("#2B3A57"), 1)
+        panel.setPadding(dp(14), dp(14), dp(14), dp(14))
         panel.elevation = dp(10).toFloat()
 
-        // header
+        // everything advanced lives in here, hidden until "MORE" is tapped
+        val adv = LinearLayout(this)
+        adv.orientation = LinearLayout.VERTICAL
+        adv.visibility = View.GONE
+
+        // ---- compact view (same layout as the Pixer Bot panel) ----
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
-        val logo = ImageView(this)
-        logo.setImageResource(R.drawable.logo)
-        header.addView(logo, LinearLayout.LayoutParams(dp(38), dp(38)))
         val titles = LinearLayout(this)
         titles.orientation = LinearLayout.VERTICAL
-        titles.addView(Ui.text(this, "CHART ANALYZER", 13f, Ui.CYAN, true))
-        titles.addView(Ui.text(this, "drag here to move", 9f, Ui.MUTED))
-        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
-        val min = roundBtn("–")
+        titles.addView(Ui.text(this, "CHART ANALYZER", 16f, Color.parseColor("#F0368F"), true))
+        titles.addView(Ui.text(this, "Market analysis", 13f, Color.WHITE))
+        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        fun circle(label: String, hex: String): TextView {
+            val t = Ui.text(this, label, 17f, Color.WHITE, true)
+            t.gravity = Gravity.CENTER
+            val bg = android.graphics.drawable.GradientDrawable()
+            bg.shape = android.graphics.drawable.GradientDrawable.OVAL
+            bg.setColor(Color.parseColor(hex))
+            t.background = bg
+            t.isClickable = true
+            return t
+        }
+        val min = circle("–", "#F5A524")
         min.setOnClickListener { showBubble() }
-        val close = roundBtn("×")
+        val close = circle("×", "#E8493F")
         close.setOnClickListener { stopSelf() }
-        header.addView(min, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(5) })
+        header.addView(min, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(8) })
         header.addView(close, LinearLayout.LayoutParams(dp(30), dp(30)))
         panel.addView(header)
+
+        val sc = LinearLayout(this)
+        sc.orientation = LinearLayout.VERTICAL
+        sc.background = Ui.rounded(this, Color.parseColor("#7A0E3B44"), 22, Color.parseColor("#2C8F96"), 1)
+        sc.setPadding(dp(12), dp(10), dp(12), dp(12))
+        fun lineView(): TextView {
+            val t = TextView(this)
+            t.maxLines = 1
+            t.setAutoSizeTextTypeUniformWithConfiguration(10, 15, 1, TypedValue.COMPLEX_UNIT_SP)
+            sc.addView(t, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+            return t
+        }
+        sAsset = lineView(); sPayout = lineView(); sDir = lineView()
+        sWin = lineView(); sEntry = lineView(); sTf = lineView()
+        sTf.setOnClickListener { cycleTf() }            // tap = change timeframe by hand, hold = automatic again
+        sTf.setOnLongClickListener { autoTf(); true }
+        panel.addView(sc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+
+        btnAnalyze = Ui.button(this, "Analyze screenshot", Color.parseColor("#38BDF8"), Color.parseColor("#6DF2F6"), Color.parseColor("#0B1B33"))
+        btnAnalyze.textSize = 16f
+        btnAnalyze.typeface = Typeface.DEFAULT
+        btnAnalyze.setPadding(dp(14), dp(17), dp(14), dp(17))
+        btnAnalyze.background = Ui.gradient(this, Color.parseColor("#38BDF8"), Color.parseColor("#6DF2F6"), 30)
+        btnAnalyze.setOnClickListener { analyze() }
+        panel.addView(btnAnalyze, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+
+        tvStatus = Ui.text(this, "Open the chart, then analyze the screenshot.", 11f, Color.parseColor("#C9D3E6"))
+        tvStatus.gravity = Gravity.CENTER
+        panel.addView(tvStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
+        val more = Ui.text(this, "MORE ▾", 10f, Ui.MUTED, true)
+        more.gravity = Gravity.CENTER
+        more.setPadding(dp(8), dp(10), dp(8), dp(4))
+        more.isClickable = true
+        more.setOnClickListener {
+            val open = adv.visibility == View.GONE
+            adv.visibility = if (open) View.VISIBLE else View.GONE
+            more.text = if (open) "LESS ▴" else "MORE ▾"
+        }
+        panel.addView(more, LinearLayout.LayoutParams(-1, -2))
 
         // detected info chips
         val (cAsset, a) = chip("ASSET"); vAsset = a
         val (cPay, p) = chip("PAYOUT"); vPayout = p
         val (cTf, t) = chip("TIMEFRAME"); vTf = t
         val (cTz, z) = chip("TIME ZONE"); vTz = z
-        cTf.setOnClickListener {
-            val i = tfChoices.indexOf(lockedTf ?: lastTfSec ?: 60)
-            lockedTf = tfChoices[(i + 1) % tfChoices.size]
-            vTf.text = tfLabel(lockedTf!!) + " (manual)"
-            vTf.setTextColor(Ui.AMBER)
-            updateEntry(lockedTf!!)
-        }
-        cTf.setOnLongClickListener {
-            lockedTf = null
-            vTf.text = "auto"
-            vTf.setTextColor(Ui.CYAN)
-            updateEntry(lastTfSec ?: 60)
-            true
-        }
-        panel.addView(pair(cAsset, cPay), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        panel.addView(pair(cTf, cTz), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        cTf.setOnClickListener { cycleTf() }
+        cTf.setOnLongClickListener { autoTf(); true }
+        adv.addView(pair(cAsset, cPay), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(pair(cTf, cTz), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
         // signal card
         val card = LinearLayout(this)
@@ -338,7 +386,7 @@ class OverlayService : Service() {
 
         tvWhy = Ui.text(this, "", 9f, Ui.MUTED)
         card.addView(tvWhy, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
-        panel.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         // live price + trade card
         val pc = LinearLayout(this)
@@ -374,7 +422,7 @@ class OverlayService : Service() {
         tvLast = Ui.text(this, "No trade finished yet", 10f, Ui.MUTED)
         pc.addView(tvLast, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         restoreLast()
-        panel.addView(pc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(pc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         // ---- STRATEGY LAB card ----
         val lc = LinearLayout(this)
@@ -410,13 +458,8 @@ class OverlayService : Service() {
             true
         }
         lc.addView(pair(btnUnproven, btnReset), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-        panel.addView(lc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(lc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         refreshLab(lastTfSec ?: 60, lastPayout, "Zoom the chart out (40+ candles) so the lab learns faster.")
-
-        // buttons
-        btnAnalyze = Ui.button(this, "ANALYZE SCREENSHOT", Ui.CYAN, Ui.BLUE, Color.parseColor("#04111F"))
-        btnAnalyze.setOnClickListener { analyze() }
-        panel.addView(btnAnalyze, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         btnTrack = toggle()
         btnAuto = toggle()
@@ -424,7 +467,7 @@ class OverlayService : Service() {
         styleToggle(btnAuto, "AUTO", false)
         btnTrack.setOnClickListener { setTracking(!tracking) }
         btnAuto.setOnClickListener { setAuto(!auto) }
-        panel.addView(pair(btnTrack, btnAuto), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(pair(btnTrack, btnAuto), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         btnTrendF = toggle()
         styleToggle(btnTrendF, "TREND FILTER", true)
@@ -433,7 +476,7 @@ class OverlayService : Service() {
             styleToggle(btnTrendF, "TREND FILTER", trendFilter)
             refreshLab(lastTfSec ?: 60, lastPayout, "")
         }
-        panel.addView(btnTrendF, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        adv.addView(btnTrendF, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
         // manual WIN / LOSS (only used when price tracking is off)
         resultRow = LinearLayout(this)
@@ -457,17 +500,17 @@ class OverlayService : Service() {
         }
         resultRow.addView(resBtn("WIN", Ui.GREEN, "#2222C55E", "W"), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
         resultRow.addView(resBtn("LOSS", Ui.RED, "#22F43F5E", "L"), LinearLayout.LayoutParams(-2, -2))
-        panel.addView(resultRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        panel.addView(resultRow, panel.indexOfChild(tvStatus) + 1, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         // footer
         tvStats = Ui.text(this, log.summary(), 10f, Ui.GREEN, true)
-        panel.addView(tvStats, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        tvStatus = Ui.text(this, "Open the chart, then tap Analyze. Keep the price tag on the right uncovered.", 9f, Ui.MUTED)
-        panel.addView(tvStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
-        panel.addView(
+        adv.addView(tvStats, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        adv.addView(
             Ui.text(this, "Win % = how often this strategy was right in the STRATEGY LAB. Break-even depends on the payout. Demo only.", 9f, Ui.MUTED),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
         )
+
+        panel.addView(adv, LinearLayout.LayoutParams(-1, -2))
 
         panelLp = WindowManager.LayoutParams(
             (resources.displayMetrics.widthPixels * PANEL_WIDTH).toInt(), -2,
@@ -530,9 +573,66 @@ class OverlayService : Service() {
         }
     }
 
+    private fun cycleTf() {
+        val i = tfChoices.indexOf(lockedTf ?: lastTfSec ?: 60)
+        lockedTf = tfChoices[(i + 1) % tfChoices.size]
+        vTf.text = tfLabel(lockedTf!!) + " (manual)"
+        vTf.setTextColor(Ui.AMBER)
+        updateEntry(lockedTf!!)
+        refreshSimple()
+    }
+
+    private fun autoTf() {
+        lockedTf = null
+        vTf.text = "auto"
+        vTf.setTextColor(Ui.CYAN)
+        updateEntry(lastTfSec ?: 60)
+        refreshSimple()
+    }
+
+    private fun setLine(tv: TextView, label: String, value: String, valueColor: Int = Color.WHITE, suffix: String = "") {
+        val sb = SpannableStringBuilder(label)
+        sb.setSpan(ForegroundColorSpan(Color.parseColor("#54D1AF")), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val st = sb.length
+        sb.append(value)
+        sb.setSpan(ForegroundColorSpan(valueColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (suffix.isNotEmpty()) {
+            val s2 = sb.length
+            sb.append(suffix)
+            sb.setSpan(ForegroundColorSpan(Ui.AMBER), s2, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        tv.text = sb
+    }
+
+    private fun tfWords(sec: Int) = when {
+        sec < 60 -> "$sec Seconds"
+        sec < 3600 -> "${sec / 60} Minute" + (if (sec / 60 == 1) "" else "s")
+        else -> "${sec / 3600} Hour" + (if (sec / 3600 == 1) "" else "s")
+    }
+
+    /** Fills the six Pixer-style lines from the current state. */
+    private fun refreshSimple() {
+        if (!::sAsset.isInitialized) return
+        setLine(sAsset, "Asset: ", vAsset.text.toString(), if (vAsset.text.toString() == "Not found") Ui.AMBER else Color.WHITE)
+        setLine(sPayout, "Payout: ", vPayout.text.toString(), if (vPayout.text.toString() == "Not found") Ui.AMBER else Color.WHITE)
+
+        val dir = tvDir.text.toString().replace("▲", "").replace("▼", "").trim()
+        val hasSignal = dir == "UP" || dir == "DOWN"
+        setLine(sDir, "Direction: ", if (hasSignal) dir else if (dir == "NEUTRAL") "No signal" else "—",
+            if (hasSignal) tvDir.currentTextColor else Ui.AMBER)
+        setLine(sWin, "Win rate: ", if (hasSignal) tvPct.text.toString() + (lastPickName?.let { "  ($it)" } ?: "") else "—")
+
+        val e = tvEntry.text.toString().removePrefix("ENTRY").trim()
+        val left = ((entryEpoch - System.currentTimeMillis()) / 1000L).toInt()
+        val cd = if (entryEpoch > 0L && left >= 0) "   in %02d:%02d".format(left / 60, left % 60) else ""
+        setLine(sEntry, "Entry Time: ", if (e.isEmpty() || e == "—") "—" else "$e (${tzLabel(lastTzUsed)})", Color.WHITE, cd)
+
+        setLine(sTf, "Timeframe: ", tfWords(lockedTf ?: lastTfSec ?: 60) + (if (lockedTf != null) " (manual)" else ""))
+    }
+
     private fun setBusy(b: Boolean) {
         busy = b
-        btnAnalyze.text = if (b) "ANALYZING…" else "ANALYZE SCREENSHOT"
+        btnAnalyze.text = if (b) "Analyzing…" else "Analyze screenshot"
         btnAnalyze.alpha = if (b) 0.6f else 1f
     }
 
@@ -583,6 +683,7 @@ class OverlayService : Service() {
                 }
             }
             updateTradeText()
+            refreshSimple()
             handler.postDelayed(this, 500)
         }
     }
@@ -889,6 +990,7 @@ class OverlayService : Service() {
                 labNote = "+$added new results from this scan."
             } else labNote = "Not scoring this scan (a candle was just opening or closing)."
             val pick = lab.pick(Strategies.live(candles, vols), tfSec, payout, trendFilter, showUnproven)
+            lastPickName = if (pick.signal != null) pick.strategy else null
             sig = pick.signal ?: Signal("NEUTRAL", 0, listOf(pick.message))
         }
         refreshLab(tfSec, payout, labNote)
